@@ -1,0 +1,79 @@
+namespace bwho
+
+const HELP: str = """
+bwho - see which program is using a file or folder, and free it
+
+  bwho report.docx              show who is using a file
+  bwho "C:\\my project"          show who is using a folder or anything inside it
+  bwho . --all                  list every file, not just the first ones
+  bwho close report.docx        close the programs that use it, asking for each one
+  bwho close report.docx -y     the same, without asking
+  bwho close report.docx --force   end them at once, even if they have unsaved work
+
+  bwho menu on                  add "Who is using this?" to the right-click menu
+  bwho menu on "Other text"     the same, with your own words
+  bwho menu off                 remove it
+
+Exit codes: 0 done, 1 nobody uses it or it could not be freed, 2 wrong arguments or error.
+"""
+
+priv fn full(path: str) -> str needs { Win } fails { Failed } {
+    let .Some(p) = absolute(path) else { fail Failed { what: path.clone(), why: "that is not a valid path" } }
+    p
+}
+
+/// Run from the right-click menu, in a window of its own that would vanish with the answer.
+priv fn ask(path: str) -> u8 needs { Win, std.sys.Stdio } fails { std.sys.IoError } {
+    let typed = ""
+    std.sys.Stdio.write_out("$path\n\n")?
+    let code: u8 = try { free(full(path)?, How { yes: false, force: false }, mut typed)? } catch {
+        Failed { what, why } => {
+            std.sys.Stdio.eprintln("Can't check $what: $why.")
+            2
+        }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("\nPress Enter to close this window.")?
+    let _ = next_line(mut typed)?
+    code
+}
+
+priv fn main_with(args: Vec<str>) -> u8 needs { Win, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    match parse(args) {
+        .Help => { std.sys.Stdio.write_out(HELP)?; 0 }
+        .Version => { std.sys.Stdio.write_out("bwho 0.1.0\n")?; 0 }
+        .Show { path, all } => {
+            let root = full(path)?
+            let found = scan(root)?
+            if found.holders.is_empty() {
+                std.sys.Stdio.write_out(nobody(found.skipped))?
+                return 1
+            }
+            std.sys.Stdio.write_out(render(found, root, all))?
+            0
+        }
+        .Close { path, how } => {
+            let typed = ""
+            free(full(path)?, how, mut typed)?
+        }
+        .Ask(path) => ask(path)?
+        .MenuOn(label) => { menu_on(label)?; 0 }
+        .MenuOff => { menu_off()?; 0 }
+        .Wrong(why) => {
+            std.sys.Stdio.eprintln("$why\nRun 'bwho --help' to see how it works.")
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win } {
+        try { main_with(std.os.args())? } catch {
+            Failed { what, why } => {
+                std.sys.Stdio.eprintln("Can't check $what: $why.")
+                2
+            }
+            std.sys.IoError { .. } => 2
+        }
+    }
+}

@@ -1,0 +1,83 @@
+/// Arguments in, text out.
+namespace bwho
+
+pub enum Command {
+    Help
+    Version
+    Show { path: str, all: bool }
+    Close { path: str, how: How }
+    /// What the right-click menu runs: like close, but the window waits before it goes away.
+    Ask(str)
+    MenuOn(str)
+    MenuOff
+    Wrong(str)
+}
+
+pub fn parse(args: Vec<str>) -> Command {
+    let yes = false
+    let force = false
+    let all = false
+    let words: Vec<str> = []
+    for a in args {
+        match a {
+            "-h" | "--help" | "help" => { return .Help }
+            "--version" => { return .Version }
+            "-y" | "--yes" => { yes = true }
+            "--force" => { force = true }
+            "--all" => { all = true }
+            _ if a.starts_with("-") => { return .Wrong("Unknown option $a.") }
+            _ => { words.push(a.clone()) }
+        }
+    }
+    if words.is_empty() && !yes && !force && !all { return .Help }
+    let first = if words.is_empty() { "" } else { words[0].clone() }
+    let close = first == "close"
+    let ask = first == "ask"
+    if (yes || force) && !close { return .Wrong("-y and --force only go with close.") }
+    if all && close { return .Wrong("--all does not go with close.") }
+    if first == "menu" {
+        if all { return .Wrong("--all does not go with menu.") }
+        if words.len() == 2 && words[1] == "on" { return .MenuOn("Who is using this?") }
+        if words.len() == 3 && words[1] == "on" && !words[2].is_empty() { return .MenuOn(words[2].clone()) }
+        if words.len() == 2 && words[1] == "off" { return .MenuOff }
+        return .Wrong("Use 'bwho menu on' or 'bwho menu off'. For a file called menu, write .\\menu.")
+    }
+    let expected: u64 = if close || ask { 2 } else { 1 }
+    if words.len() < expected { return .Wrong("Say which file or folder.") }
+    if words.len() > expected { return .Wrong("Give one file or folder. If its name has spaces, put it in quotes.") }
+    // "C:\my folder\" reaches us as C:\my folder" because \" means a quote.
+    let last = words[expected - 1]
+    let path = if last.ends_with("\"") { last[0..last.len() - 1] } else { last[0..] }
+    if path.is_empty() { return .Wrong("Say which file or folder.") }
+    if ask { return .Ask(path.clone()) }
+    if close { .Close { path: path.clone(), how: How { yes, force } } } else { .Show { path: path.clone(), all } }
+}
+
+const SHOWN: u64 = 5
+
+/// The part of `file` below `root`, or all of it when it is `root` itself.
+pub fn short(file: str, root: str) -> str {
+    let start = if root.ends_with("\\") { root.len() } else { root.len() + 1 }
+    if file.len() > start && file.starts_with(root) { return file[start..].clone() }
+    file.clone()
+}
+
+pub fn render(s: Scan, root: str, all: bool) -> str {
+    let out = ""
+    for h in s.holders {
+        out.push("${h.program} (PID ${h.pid})\n")
+        for i in 0..h.files.len() {
+            if i == SHOWN && !all && h.files.len() > SHOWN + 1 {
+                out.push("  and ${h.files.len() - SHOWN} more\n")
+                break
+            }
+            out.push("  ${short(h.files[i], root)}\n")
+        }
+    }
+    out
+}
+
+pub fn nobody(skipped: u64) -> str {
+    if skipped == 0 { return "Nobody is using it.\n" }
+    "Nobody seems to be using it, but Windows did not let bwho look at $skipped items. Try from an administrator terminal.\n"
+}

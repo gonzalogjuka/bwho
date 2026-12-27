@@ -1,0 +1,157 @@
+/// Closing the programs that hold a file. This is the only part that changes anything.
+namespace bwho
+
+const TERMINATE: u32 = 0x0001
+const QUERY: u32 = 0x1000 // PROCESS_QUERY_LIMITED_INFORMATION
+const SYNCHRONIZE: u32 = 0x0010_0000
+const PLEASE_CLOSE: u32 = 0x0010 // WM_CLOSE
+const WINDOW_GONE: u32 = 1400 // ERROR_INVALID_WINDOW_HANDLE
+
+@derive(Copy)
+pub struct How { pub yes: bool, pub force: bool }
+
+/// Programs that belong to Windows are never closed: that can crash or lock the PC. The exceptions
+/// are the ones people open themselves, above all a terminal left in the folder.
+pub fn is_part_of_windows(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    if p.is_empty() { return true }
+    if !p.contains(":\\windows\\") { return false }
+    for name in ["\\cmd.exe", "\\powershell.exe", "\\notepad.exe", "\\wscript.exe", "\\cscript.exe"] {
+        if p.ends_with(name) { return false }
+    }
+    true
+}
+
+/// `pid` and every program above it: the terminal bwho was started from is one of them.
+pub fn ancestors(parents: Map<u32, u32>, pid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let now = pid
+    // Windows reuses process numbers, so the chain can loop.
+    while now != 0 && !out.contains(now) {
+        out.push(now)
+        now = parents.lookup(now) ?? 0
+    }
+    out
+}
+
+priv fn path_of(process: u64) -> str needs { Win } {
+    let name: Vec<u16> = Vec.filled(32_768, 0)
+    let len: u32 = 32_767
+    if Win.image_name(process, 0, mut name, mut len) == 0 { return "" }
+    text_of(name)
+}
+
+/// The windows of a program that the person can see.
+priv fn windows_of(pid: u32) -> Vec<u64> needs { Win } {
+    let out: Vec<u64> = []
+    for _ in 0..5 {
+        let window = Win.next_window(0, 0, 0, 0)
+        while window != 0 {
+            let owner: u32 = 0
+            let _ = Win.window_owner(window, mut owner)
+            if owner == pid && Win.is_visible(window) != 0 && !out.contains(window) { out.push(window) }
+            window = Win.next_window(0, window, 0, 0)
+        }
+        // A window that closes in the middle cuts the list short: go over it again.
+        if Win.last_error() != WINDOW_GONE { break }
+    }
+    out
+}
+
+/// Asks its windows to close, as the X button does, and waits up to ten seconds.
+priv fn ask_to_close(h: Holder, process: u64, windows: Vec<u64>) -> bool needs { Win } {
+    for w in windows { let _ = Win.post(w, PLEASE_CLOSE, 0, 0) }
+    for _ in 0..40 {
+        if Win.wait(process, 250) == 0 || !still_uses(h.pid, h.files) { return true }
+    }
+    false
+}
+
+/// One line of what the person typed. The rest stays in `typed` for the next question.
+pub fn next_line(mut typed: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while !typed.contains("\n") {
+        let more = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut more)? == 0 { break }
+        typed.push(more.to_str() ?? "")
+    }
+    let end = typed.find("\n") ?? typed.len()
+    let line = typed[0..end].clone()
+    typed = typed[std.num.min(end + 1, typed.len())..].clone()
+    line
+}
+
+priv fn close_one(h: Holder, how: How, above: Vec<u32>, mut typed: str) needs { Win, std.sys.Stdio } fails { std.sys.IoError } {
+    let who = "${h.program} (PID ${h.pid})"
+    if h.pid <= 4 {
+        std.sys.Stdio.eprintln("Windows itself is using it, so it was left alone.")
+        return
+    }
+    if above.contains(h.pid) {
+        std.sys.Stdio.eprintln("$who is where you are running bwho, so it was left alone. If it is a terminal, use 'cd' to leave the folder.")
+        return
+    }
+    if std.text.ascii_lower_str(h.program) == "explorer.exe" {
+        std.sys.Stdio.eprintln("$who is the Windows desktop, so it was left alone. Close the File Explorer window or preview that shows it.")
+        return
+    }
+    // Holding the process open from here on means its number can't pass to another program.
+    let process = Win.open_process(TERMINATE | QUERY | SYNCHRONIZE, 0, h.pid)
+    if process == 0 {
+        let why = if Win.last_error() == 5 { "Windows denied access; try again from an administrator terminal" } else { "it is no longer running" }
+        std.sys.Stdio.eprintln("Could not close $who: $why.")
+        return
+    }
+    defer { let _ = Win.close(process) }
+    let path = path_of(process)
+    let critical: i32 = 0
+    let known = Win.is_critical(process, mut critical)
+    if known == 0 || critical != 0 || is_part_of_windows(path) {
+        std.sys.Stdio.eprintln("$who is part of Windows, so it was left alone.")
+        return
+    }
+    let windows: Vec<u64> = if how.force { [] } else { windows_of(h.pid) }
+    if !how.yes {
+        let what = if windows.is_empty() { "It will be ended at once: unsaved work in it will be lost." } else { "It will be asked to close, so it can offer to save." }
+        std.sys.Stdio.write_out("$who\n  $path\nClose it? $what [y/N] ")?
+        let text = std.text.ascii_lower_str(next_line(mut typed)?.trim())
+        if text != "y" && text != "yes" {
+            std.sys.Stdio.write_out("$who was left open.\n")?
+            return
+        }
+    }
+    // The answer may have taken a while: make sure it still uses the file.
+    if !still_uses(h.pid, h.files) {
+        std.sys.Stdio.write_out("$who already let go of it.\n")?
+        return
+    }
+    if !windows.is_empty() {
+        if ask_to_close(h, process, windows) {
+            std.sys.Stdio.write_out("Closed $who.\n")?
+        } else {
+            std.sys.Stdio.eprintln("$who is still open. It may be waiting for your answer. To end it anyway, add --force.")
+        }
+        return
+    }
+    if Win.terminate(process, 1) != 0 && Win.wait(process, 5_000) == 0 {
+        std.sys.Stdio.write_out("Closed $who.\n")?
+    } else {
+        std.sys.Stdio.eprintln("Windows did not close $who.")
+    }
+}
+
+pub fn free(path: str, how: How, mut typed: str) -> u8 needs { Win, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let found = scan(path)?
+    if found.holders.is_empty() {
+        std.sys.Stdio.write_out(nobody(found.skipped))?
+        return 1
+    }
+    let above = ancestors(processes().parents, Win.own_pid())
+    for h in found.holders { close_one(h, how, above, mut typed)? }
+    let left = scan(path)?
+    if left.holders.is_empty() {
+        std.sys.Stdio.write_out("Nobody is using it now.\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("Still in use by:\n${render(left, path, false)}")?
+    1
+}

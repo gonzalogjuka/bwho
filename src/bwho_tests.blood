@@ -1,0 +1,100 @@
+namespace bwho
+
+test "arguments" {
+    assert parse([]) is .Help
+    assert parse(["a.txt"]) is .Show { path: "a.txt", all: false }
+    assert parse(["--all", "a b"]) is .Show { path: "a b", all: true }
+    let .Close { path, how } = parse(["close", "a.txt"]) else { assert false; return }
+    assert path == "a.txt" && !how.yes && !how.force
+    let .Close { path: other, how: hard } = parse(["-y", "close", "--force", "a.txt"]) else { assert false; return }
+    assert other == "a.txt" && hard.yes && hard.force
+    assert parse(["C:\\my folder\""]) is .Show { path: "C:\\my folder", all: false }
+}
+
+test "wrong arguments never reach close" {
+    assert parse(["close"]) is .Wrong(_)
+    assert parse(["close", "a", "b"]) is .Wrong(_)
+    assert parse(["close", "\""]) is .Wrong(_)
+    assert parse(["a", "-y"]) is .Wrong(_)
+    assert parse(["a", "--force"]) is .Wrong(_)
+    assert parse(["-y"]) is .Wrong(_)
+    assert parse(["--kill", "close", "a"]) is .Wrong(_)
+}
+
+test "the right-click menu" {
+    assert parse(["menu", "on"]) is .MenuOn("Who is using this?")
+    assert parse(["menu", "on", "¿Quién lo usa?"]) is .MenuOn("¿Quién lo usa?")
+    assert parse(["menu", "off"]) is .MenuOff
+    assert parse(["menu"]) is .Wrong(_)
+    assert parse(["menu", "off", "x"]) is .Wrong(_)
+    assert parse(["menu", "on", "-y"]) is .Wrong(_)
+    assert parse(["ask", "C:\\a b"]) is .Ask("C:\\a b")
+    assert parse(["ask", "C:\\a", "-y"]) is .Wrong(_)
+    assert command_for("C:\\my tools\\bwho.exe") == "\"C:\\my tools\\bwho.exe\" ask \"%1\""
+}
+
+test "reads the process list" {
+    let b: Vec<u8> = Vec.filled(24, 0)
+    b[0] = 2
+    b[8] = 0x34
+    b[9] = 0x12
+    b[16] = 7
+    assert parse_pids(b) == [0x1234, 7]
+    // It promises more than it has.
+    b[0] = 200
+    assert parse_pids(b).len() == 2
+    assert parse_pids(b.view_of()[0..3]).is_empty()
+    assert parse_pids(b.view_of()[0..15]).is_empty()
+}
+
+test "links to other places are not entered" {
+    assert enters(0x10, 0)
+    assert !enters(0x20, 0)
+    assert !enters(0x410, 0xA000_0003)
+    assert !enters(0x410, 0xA000_000C)
+    assert enters(0x410, 0x9000_001A) // OneDrive folder
+}
+
+test "programs are always checked" {
+    assert is_program("Node.EXE")
+    assert is_program("sqlite.node")
+    assert !is_program("exe.txt")
+}
+
+test "Windows programs are recognised" {
+    assert is_part_of_windows("C:\\Windows\\System32\\svchost.exe")
+    assert is_part_of_windows("C:\\Windows\\explorer.exe")
+    assert is_part_of_windows("")
+    assert !is_part_of_windows("C:\\Windows\\System32\\cmd.exe")
+    assert is_part_of_windows("C:\\Windows\\System32\\notcmd.exe")
+    assert !is_part_of_windows("C:\\Users\\me\\windows\\node.exe")
+}
+
+test "ancestors, even if the numbers loop" {
+    let parents: Map<u32, u32> = Map.new()
+    parents.insert(9, 5)
+    parents.insert(5, 3)
+    parents.insert(3, 9)
+    parents.insert(8, 3)
+    assert ancestors(parents, 9) == [9, 5, 3]
+    assert ancestors(parents, 77) == [77]
+}
+
+test "text for people" {
+    assert short("C:\\a\\b\\c.txt", "C:\\a") == "b\\c.txt"
+    assert short("C:\\c.txt", "C:\\") == "c.txt"
+    assert short("C:\\a", "C:\\a") == "C:\\a"
+    let files: Vec<str> = []
+    for i in 0..9 { files.push("C:\\a\\$i") }
+    let s = Scan { holders: [Holder { pid: 7, program: "x.exe", files }] }
+    assert render(s, "C:\\a", false) == "x.exe (PID 7)\n  0\n  1\n  2\n  3\n  4\n  and 4 more\n"
+    assert render(s, "C:\\a", true).lines().len() == 10
+}
+
+test "paths and text for Windows" {
+    assert long_path("C:\\a") == "\\\\?\\C:\\a"
+    assert long_path("\\\\pc\\a") == "\\\\?\\UNC\\pc\\a"
+    assert long_path("\\\\?\\C:\\a") == "\\\\?\\C:\\a"
+    assert text_of(wide("añ😀")) == "añ😀"
+    assert text_of([0xD83D, 0x61]) == "\u{FFFD}a"
+}

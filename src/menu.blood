@@ -1,0 +1,50 @@
+/// The option in the right-click menu of files and folders. It only touches two keys of its own,
+/// for the current user, so it needs no administrator rights.
+namespace bwho
+
+const CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+const TEXT: u32 = 1 // REG_SZ
+const NOT_THERE: u32 = 2 // ERROR_FILE_NOT_FOUND
+
+const PLACES: [str; 2] = ["Software\\Classes\\*\\shell\\bwho", "Software\\Classes\\Directory\\shell\\bwho"]
+
+/// What Windows runs. Names can't contain quotes, so the path can't escape from its own.
+pub fn command_for(exe: str) -> str {
+    "\"$exe\" ask \"%1\""
+}
+
+priv fn write(key: str, name: str, text: str) needs { Win } fails { Failed } {
+    let units = wide(text)
+    let size = (units.len() * 2).to_u32()
+    let code = Win.set_value(CURRENT_USER, wide(key), wide(name), TEXT, units, size)
+    if code != 0 { fail Failed { what: "the right-click menu", why: explain(code) } }
+}
+
+priv fn own_path() -> str needs { Win } fails { Failed } {
+    let out: Vec<u16> = Vec.filled(32_768, 0)
+    let len = Win.module_name(0, mut out, 32_768)
+    if len == 0 || len >= 32_768 { fail Failed { what: "the right-click menu", why: "bwho could not find its own file" } }
+    text_of(out)
+}
+
+pub fn menu_on(label: str) needs { Win, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let exe = own_path()?
+    for key in PLACES {
+        write(key, "MUIVerb", label)?
+        write(key, "Icon", exe)?
+        // One window for one file, not fifteen at once.
+        write(key, "MultiSelectModel", "Single")?
+        write("$key\\command", "", command_for(exe))?
+    }
+    std.sys.Stdio.write_out("Added \"$label\" to the right-click menu of files and folders.\nOn Windows 11 it may be under \"Show more options\".\nIt runs $exe: if you move that file, run 'bwho menu on' again.\n")?
+}
+
+pub fn menu_off() needs { Win, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let removed = false
+    for key in PLACES {
+        let code = Win.delete_tree(CURRENT_USER, wide(key))
+        if code != 0 && code != NOT_THERE { fail Failed { what: "the right-click menu", why: explain(code) } }
+        if code == 0 { removed = true }
+    }
+    std.sys.Stdio.write_out(if removed { "Removed from the right-click menu.\n" } else { "It was not in the right-click menu.\n" })?
+}

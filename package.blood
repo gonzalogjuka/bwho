@@ -1,0 +1,19 @@
+/// `bwho`: see which program is using a file or folder on Windows, and free it.
+Package {
+    name: "bwho"
+    version: "0.1.0"
+    src: "src"
+    entry: "bwho.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "GetFullPathNameW", "FindFirstFileExW", "FindNextFileW", "FindClose",
+            "CreateFileW", "DeviceIoControl", "NtQueryInformationFile", "GetDriveTypeW", "CloseHandle", "GetLastError",
+            "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "GetCurrentProcessId",
+            "OpenProcess", "TerminateProcess", "WaitForSingleObject", "QueryFullProcessImageNameW", "IsProcessCritical",
+            "FindWindowExW", "GetWindowThreadProcessId", "IsWindowVisible", "PostMessageW",
+            "GetModuleFileNameW", "RegSetKeyValueW", "RegDeleteTreeW",
+        ]
+        windows: Link { libs: ["kernel32", "ntdll", "user32", "advapi32"] }
+    }
+}

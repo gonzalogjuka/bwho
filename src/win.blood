@@ -1,0 +1,105 @@
+/// The Windows calls `bwho` needs. Structures are read from plain byte buffers, so nothing here
+/// depends on how Blood lays out memory.
+namespace bwho
+
+pub extern service Win {
+    fn full_path(@ptr name: [u16], size: u32, @ptr mut out: [u16], file_part: u64) -> u32 = "GetFullPathNameW";
+    fn find_first(@ptr pattern: [u16], level: u32, @ptr mut entry: [u8], search: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn find_next(find: u64, @ptr mut entry: [u8]) -> i32 = "FindNextFileW";
+    fn find_close(find: u64) -> i32 = "FindClose";
+    fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn control(file: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, mut got: u32, @ptr mut overlapped: [u8]) -> i32 = "DeviceIoControl";
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn query_file(file: u64, @ptr mut status: [u8], @ptr mut info: [u8], size: u32, class: u32) -> u32 = "NtQueryInformationFile";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn first_process(snapshot: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW";
+    fn next_process(snapshot: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW";
+    fn own_pid() -> u32 = "GetCurrentProcessId";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn terminate(process: u64, exit_code: u32) -> i32 = "TerminateProcess";
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn image_name(process: u64, flags: u32, @ptr mut name: [u16], mut len: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn is_critical(process: u64, mut critical: i32) -> i32 = "IsProcessCritical";
+    fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn window_owner(window: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn module_name(module: u64, @ptr mut out: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn set_value(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> u32 = "RegSetKeyValueW";
+    fn delete_tree(root: u64, @ptr key: [u16]) -> u32 = "RegDeleteTreeW";
+}
+
+pub const INVALID: u64 = std.u64.MAX
+
+pub fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// Reads UTF-16 up to the first zero. Unpaired surrogates become U+FFFD.
+pub fn text_of(units: [u16]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() && units[i] != 0 {
+        let c = units[i].to_u32()
+        i += 1
+        if c >= 0xD800 && c < 0xDC00 && i < units.len() && units[i] >= 0xDC00 && units[i] < 0xE000 {
+            out.push_char(std.text.Char(0x10000 + ((c - 0xD800) << 10) + (units[i].to_u32() - 0xDC00)))
+            i += 1
+        } else if c >= 0xD800 && c < 0xE000 {
+            out.push_char(0xFFFD)
+        } else {
+            out.push_char(std.text.Char(c))
+        }
+    }
+    out
+}
+
+pub fn units_of(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(b.len() / 2)
+    for i in 0..b.len() / 2 {
+        out.push(b[2 * i].to_u16() | (b[2 * i + 1].to_u16() << 8))
+    }
+    out
+}
+
+/// UTF-16 with a final zero, as Windows wants it.
+pub fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len() + 1)
+    for c: u32 in text.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            out.push((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// The spelling that lets Windows open paths longer than 260 letters.
+pub fn long_path(path: str) -> str {
+    if path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") { return path.clone() }
+    if path.starts_with("\\\\") { return "\\\\?\\UNC\\${path[2..]}" }
+    "\\\\?\\$path"
+}
+
+pub fn absolute(path: str) -> Option<str> needs { Win } {
+    let out: Vec<u16> = Vec.filled(32_768, 0)
+    let len = Win.full_path(wide(path), 32_768, mut out, 0).to_u64()
+    if len == 0 || len >= 32_768 { return .None }
+    let text = text_of(out)
+    // "C:\folder\" and "C:\folder" are the same place; "C:\" needs its slash.
+    if text.len() > 3 && text.ends_with("\\") { return .Some(text[0..text.len() - 1].clone()) }
+    .Some(text)
+}
+
+pub fn explain(code: u32) -> str {
+    match code {
+        2 | 3 => "it does not exist"
+        5 => "Windows denied access"
+        _ => "Windows error $code"
+    }
+}

@@ -1,0 +1,218 @@
+/// Who is using a file, or anything inside a folder. Nothing here changes anything.
+namespace bwho
+
+const READ_ATTRIBUTES: u32 = 0x80 // never clashes with the program that has the file open
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+const FOLDERS_TOO: u32 = 0x0200_0000 // FILE_FLAG_BACKUP_SEMANTICS
+const LINK_ITSELF: u32 = 0x0020_0000 // FILE_FLAG_OPEN_REPARSE_POINT
+const PROCESSES_USING_FILE: u32 = 47 // FileProcessIdsUsingFileInformation
+const TOO_SMALL: u32 = 0xC000_0004 // STATUS_INFO_LENGTH_MISMATCH
+const TOO_SMALL_TOO: u32 = 0x8000_0005 // STATUS_BUFFER_OVERFLOW
+const DELETE: u32 = 0x0001_0000
+const ASYNC: u32 = 0x4000_0000 // FILE_FLAG_OVERLAPPED
+const OPLOCK: u32 = 0x0009_0000 // FSCTL_REQUEST_OPLOCK_LEVEL_1
+const PENDING: u32 = 997 // ERROR_IO_PENDING: the oplock was granted
+const IN_USE: u32 = 32 // ERROR_SHARING_VIOLATION
+const NETWORK_DRIVE: u32 = 4
+const FOLDER: u32 = 0x10
+const LINK: u32 = 0x400
+
+pub struct Failed { pub what: str, pub why: str }
+
+pub struct Processes { pub names: Map<u32, str>, pub parents: Map<u32, u32> }
+
+pub struct Holder {
+    pub pid: u32
+    pub program: str
+    pub files: Vec<str>
+}
+
+pub struct Scan {
+    pub holders: Vec<Holder>
+    /// Items Windows did not let us look at.
+    pub skipped: u64 = 0
+}
+
+/// A count, four empty bytes, and one 64-bit number for each process.
+pub fn parse_pids(info: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if info.len() < 4 { return out }
+    for i in 0..u32_at(info, 0).to_u64() {
+        let at = 8 + i * 8
+        if at + 8 > info.len() { break }
+        out.push(u32_at(info, at))
+    }
+    out
+}
+
+/// The processes that have this very file or folder open, or running, or as current folder.
+pub fn users_of(path: str, extra: u32) -> Vec<u32> needs { Win } fails { Failed } {
+    let file = Win.create_file(wide(long_path(path)), READ_ATTRIBUTES, SHARE_ALL, 0, OPEN_EXISTING, FOLDERS_TOO | extra, 0)
+    if file == INVALID { fail Failed { what: path.clone(), why: explain(Win.last_error()) } }
+    defer { let _ = Win.close(file) }
+    let room: u64 = 1_024
+    for _ in 0..8 {
+        let status: Vec<u8> = Vec.filled(16, 0)
+        let info: Vec<u8> = Vec.filled(room, 0)
+        let code = Win.query_file(file, mut status, mut info, room.to_u32(), PROCESSES_USING_FILE)
+        if code == 0 { return parse_pids(info) }
+        if code != TOO_SMALL && code != TOO_SMALL_TOO { fail Failed { what: path.clone(), why: "Windows can't tell who uses files there (status $code)" } }
+        room = room * 4
+    }
+    fail Failed { what: path.clone(), why: "too many programs use it" }
+}
+
+/// Every running process. Works for system processes without administrator rights.
+pub fn processes() -> Processes needs { Win } {
+    let all = Processes { names: Map.new(), parents: Map.new() }
+    let snapshot = Win.snapshot(2, 0)
+    if snapshot == INVALID { return all }
+    // PROCESSENTRY32W: 568 bytes, the process id at 8, its parent at 32 and the file name at 44.
+    let entry: Vec<u8> = Vec.filled(568, 0)
+    entry[0] = 0x38
+    entry[1] = 0x02
+    let more = Win.first_process(snapshot, mut entry)
+    while more != 0 {
+        let pid = u32_at(entry, 8)
+        all.names.insert(pid, text_of(units_of(entry.view_of()[44..564])))
+        all.parents.insert(pid, u32_at(entry, 32))
+        more = Win.next_process(snapshot, mut entry)
+    }
+    let _ = Win.close(snapshot)
+    all
+}
+
+/// Running programs and their parts stay in use without being open, so `maybe_used` can't see them.
+pub fn is_program(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for ending in [".exe", ".dll", ".pyd", ".node", ".ocx", ".cpl", ".scr", ".sys", ".drv", ".ax", ".com"] {
+        if n.ends_with(ending) { return true }
+    }
+    false
+}
+
+/// A quick test, because `users_of` takes about 25 ms and a folder can hold thousands of files.
+/// `false` means nobody has it open.
+///
+/// For files it asks for an oplock, which Windows only grants when nobody else has the file open.
+/// If a program opens the file meanwhile, Windows makes it wait for us instead of failing.
+/// Folders have no such oplock: there it tries whether the folder could be deleted, without doing it.
+///
+/// `overlapped` has to outlive the call: Windows writes to it when the oplock ends.
+priv fn maybe_used(path: str, folder: bool, mut overlapped: [u8]) -> bool needs { Win } {
+    let access = if folder { DELETE | READ_ATTRIBUTES } else { READ_ATTRIBUTES }
+    let how = FOLDERS_TOO | LINK_ITSELF | if folder { 0 } else { ASYNC }
+    let file = Win.create_file(wide(long_path(path)), access, SHARE_ALL, 0, OPEN_EXISTING, how, 0)
+    if file == INVALID { return true }
+    if folder {
+        let _ = Win.close(file)
+        return false
+    }
+    for b in mut overlapped { b = 0 }
+    let got: u32 = 0
+    let done = Win.control(file, OPLOCK, 0, 0, 0, 0, mut got, mut overlapped)
+    let granted = done == 0 && Win.last_error() == PENDING
+    let _ = Win.close(file)
+    !granted
+}
+
+/// Windows only knows about programs of this PC.
+priv fn on_network(path: str) -> bool needs { Win } {
+    if path.starts_with("\\\\") { return !path.starts_with("\\\\?\\") && !path.starts_with("\\\\.\\") }
+    path.len() >= 3 && Win.drive_type(wide(path[0..3])) == NETWORK_DRIVE
+}
+
+/// One item of a folder.
+priv struct Item { name: str, folder: bool }
+
+/// Links to other places are listed but never entered.
+pub fn enters(attributes: u32, tag: u32) -> bool {
+    if attributes & FOLDER == 0 { return false }
+    !(attributes & LINK != 0 && (tag == 0xA000_0003 || tag == 0xA000_000C))
+}
+
+priv fn list(folder: str) -> Option<Vec<Item>> needs { Win } {
+    let slash = if folder.ends_with("\\") { "" } else { "\\" }
+    // WIN32_FIND_DATAW: attributes at 0, kind of link at 36, name at 44.
+    let entry: Vec<u8> = Vec.filled(592, 0)
+    let find = Win.find_first(wide("${long_path(folder)}$slash*"), 1, mut entry, 0, 0, 2)
+    if find == INVALID { return .None }
+    let out: Vec<Item> = []
+    let more: i32 = 1
+    while more != 0 {
+        let name = text_of(units_of(entry.view_of()[44..564]))
+        if name != "." && name != ".." {
+            out.push(Item { folder: enters(u32_at(entry, 0), u32_at(entry, 36)), name })
+        }
+        more = Win.find_next(find, mut entry)
+    }
+    let _ = Win.find_close(find)
+    .Some(out)
+}
+
+priv fn note(mut scan: Scan, mut places: Map<u32, u64>, all: Processes, path: str, pids: Vec<u32>, own: u32) {
+    for pid in pids {
+        // Looking at a file means opening it, so this program always finds itself.
+        if pid == own { continue }
+        let at = places.lookup(pid) ?? scan.holders.len()
+        if at == scan.holders.len() {
+            places.insert(pid, at)
+            scan.holders.push(Holder { pid, program: all.names.lookup(pid) ?? "unknown program", files: [] })
+        }
+        // Windows can name the same process twice for one file.
+        let n = scan.holders[at].files.len()
+        if n == 0 || scan.holders[at].files[n - 1] != path { scan.holders[at].files.push(path.clone()) }
+    }
+}
+
+/// `path` has to be absolute.
+pub fn scan(path: str) -> Scan needs { Win, std.sys.Stdio } fails { Failed } {
+    if on_network(path) {
+        fail Failed { what: path.clone(), why: "it is on the network. Run bwho on the PC that has the file" }
+    }
+    let out = Scan { holders: [] }
+    let places: Map<u32, u64> = Map.new()
+    let all = processes()
+    let own = Win.own_pid()
+    note(mut out, mut places, all, path, users_of(path, 0)?, own)
+    // The slow question, only for what the quick test could not discard.
+    let doubts: Vec<str> = []
+    let overlapped: Vec<u8> = Vec.filled(32, 0)
+    let folders: Vec<str> = []
+    if list(path) is .Some(_) { folders.push(path.clone()) }
+    while !folders.is_empty() {
+        let folder = folders.pop() ?? ""
+        let .Some(items) = list(folder) else {
+            out.skipped += 1
+            continue
+        }
+        let slash = if folder.ends_with("\\") { "" } else { "\\" }
+        for item in move items {
+            let full = "$folder$slash${item.name}"
+            if is_program(item.name) || maybe_used(full, item.folder, mut overlapped) { doubts.push(full.clone()) }
+            if item.folder { folders.push(full) }
+        }
+    }
+    if doubts.len() > 200 {
+        std.sys.Stdio.eprintln("Checking ${doubts.len()} programs and busy files, about ${doubts.len() / 40} seconds...")
+    }
+    for full in doubts {
+        match try users_of(full, LINK_ITSELF) {
+            .Ok(pids) => note(mut out, mut places, all, full, pids, own)
+            .Err(_) => { out.skipped += 1 }
+        }
+    }
+    out
+}
+
+/// Whether `pid` still uses any of `files`. A file that is gone is not used.
+pub fn still_uses(pid: u32, files: Vec<str>) -> bool needs { Win } {
+    for f in files {
+        match try users_of(f, 0) {
+            .Ok(pids) => { if pids.contains(pid) { return true } }
+            .Err(_) => {}
+        }
+    }
+    false
+}
