@@ -64,7 +64,7 @@ Exit codes: 0 done, 1 nobody uses it or it could not be freed, 2 wrong arguments
 
 ## Build
 
-With Blood 0.0.25 ([bloodup](https://github.com/gonzalogjuka/bloodup) installs it on Windows):
+With Blood 0.0.26 ([bloodup](https://github.com/gonzalogjuka/bloodup) installs it on Windows):
 
 ```
 blood test --engine vm
