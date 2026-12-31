@@ -1,5 +1,7 @@
 # bwho
 
+[![BloodPkg](https://bloodpkg.org/badge/gonzalogjuka/bwho.svg)](https://bloodpkg.org/pkg/gonzalogjuka/bwho/)
+
 "The file is open in another program." Which one? `bwho` tells you, and closes it if you want.
 For Windows, written in [Blood](https://github.com/anomalyco/blood).
 
